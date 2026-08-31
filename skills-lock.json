@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "skills": {
+    "dograh": {
+      "source": "dograh-hq/skills",
+      "sourceType": "github",
+      "skillPath": "skills/dograh/SKILL.md",
+      "computedHash": "fd08734d5fe7eebc4277432f67629f9aa5a3ee9ae09f39417a2548f215f79ee6"
+    }
+  }
+}

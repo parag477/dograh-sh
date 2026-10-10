@@ -1,11 +1,33 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from fastapi import FastAPI
+import pytest
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-from api.routes.public_agent import router
+from api.routes.public_agent import (
+    ResolvedAgentTarget,
+    TriggerCallRequest,
+    _execute_resolved_target,
+    router,
+)
 from api.services.call_concurrency import CallConcurrencyLimitError
+from api.services.telephony.outbound_readiness import OutboundSetupIncompleteError
+
+
+@pytest.fixture(autouse=True)
+def outbound_configuration_is_ready():
+    """Keep route tests focused unless they explicitly exercise readiness."""
+    guard = AsyncMock(
+        side_effect=lambda telephony_configuration_id, _organization_id, **_kwargs: (
+            telephony_configuration_id or 55
+        )
+    )
+    with patch(
+        "api.routes.public_agent.resolve_outbound_configuration_id",
+        new=guard,
+    ):
+        yield guard
 
 
 def _make_test_app() -> FastAPI:
@@ -56,7 +78,62 @@ def _provider():
     )
 
 
-def test_trigger_route_executes_as_workflow_owner():
+@pytest.mark.asyncio
+async def test_public_agent_rejects_incomplete_outbound_setup_before_run_creation(
+    outbound_configuration_is_ready,
+):
+    provider = _provider()
+    outbound_configuration_is_ready.side_effect = OutboundSetupIncompleteError(
+        55,
+        "Twilio production",
+        "Add a caller ID before placing calls.",
+    )
+    target = ResolvedAgentTarget(
+        workflow=_active_workflow(),
+        organization_id=11,
+        identifier_type="workflow_uuid",
+        identifier_value="workflow-uuid-123",
+    )
+
+    with (
+        patch("api.routes.public_agent.db_client") as mock_db,
+        patch(
+            "api.routes.public_agent.get_telephony_provider_by_id",
+            new=AsyncMock(return_value=provider),
+        ),
+    ):
+        mock_db.get_default_telephony_configuration = AsyncMock(
+            return_value=SimpleNamespace(id=55)
+        )
+        mock_db.create_workflow_run = AsyncMock()
+
+        with pytest.raises(HTTPException) as excinfo:
+            await _execute_resolved_target(
+                target,
+                TriggerCallRequest(phone_number="+15551234567"),
+                use_draft=False,
+                api_key_id=None,
+                api_key_created_by=None,
+            )
+
+    assert excinfo.value.status_code == 400
+    assert "Twilio production" in excinfo.value.detail
+    mock_db.create_workflow_run.assert_not_awaited()
+    provider.initiate_call.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "model_overrides",
+    [
+        None,
+        {
+            "model_configuration_uuid": "11111111-1111-4111-8111-111111111111",
+            "llm": {"settings": {"temperature": 0.4}},
+            "tts": {"settings": {"voice": "Alice"}},
+        },
+    ],
+)
+def test_trigger_route_executes_as_workflow_owner(model_overrides):
     app = _make_test_app()
     client = TestClient(app)
 
@@ -74,7 +151,7 @@ def test_trigger_route_executes_as_workflow_owner():
             new=quota_mock,
         ),
         patch(
-            "api.routes.public_agent.get_default_telephony_provider",
+            "api.routes.public_agent.get_telephony_provider_by_id",
             new=AsyncMock(return_value=provider),
         ),
         patch(
@@ -108,7 +185,7 @@ def test_trigger_route_executes_as_workflow_owner():
         response = client.post(
             "/public/agent/trigger-uuid-123",
             headers={"X-API-Key": "test-api-key"},
-            json={"phone_number": "+15551234567"},
+            json={"phone_number": "+15551234567", "model_overrides": model_overrides},
         )
 
     assert response.status_code == 200
@@ -126,6 +203,8 @@ def test_trigger_route_executes_as_workflow_owner():
     mock_db.get_workflow.assert_awaited_once_with(workflow.id, organization_id=11)
 
     create_kwargs = mock_db.create_workflow_run.await_args.kwargs
+    assert create_kwargs["model_configuration_overrides"] == model_overrides
+    assert "model_overrides" not in create_kwargs["initial_context"]
     assert create_kwargs["workflow_id"] == workflow.id
     assert create_kwargs["user_id"] == workflow.user_id
     assert create_kwargs["organization_id"] == workflow.organization_id
@@ -136,6 +215,7 @@ def test_trigger_route_executes_as_workflow_owner():
     assert create_kwargs["initial_context"]["api_key_id"] == 7
     assert create_kwargs["initial_context"]["api_key_created_by"] == 22
     assert create_kwargs["initial_context"]["called_number"] == "+15551234567"
+    assert create_kwargs["initial_context"]["telephony_configuration_id"] == 55
     assert create_kwargs["definition_id"] == 77
     assert "name" not in create_kwargs["initial_context"]
     assert not mock_db.get_draft_version.called
@@ -286,7 +366,7 @@ def test_workflow_uuid_route_uses_scoped_lookup_and_shared_execution():
             new=quota_mock,
         ),
         patch(
-            "api.routes.public_agent.get_default_telephony_provider",
+            "api.routes.public_agent.get_telephony_provider_by_id",
             new=AsyncMock(return_value=provider),
         ),
         patch(
@@ -377,7 +457,7 @@ def test_trigger_test_route_uses_draft_and_template_context_with_api_override():
             new=quota_mock,
         ),
         patch(
-            "api.routes.public_agent.get_default_telephony_provider",
+            "api.routes.public_agent.get_telephony_provider_by_id",
             new=AsyncMock(return_value=provider),
         ),
         patch(
@@ -475,7 +555,7 @@ def test_workflow_uuid_test_route_uses_draft_and_template_context():
             new=quota_mock,
         ),
         patch(
-            "api.routes.public_agent.get_default_telephony_provider",
+            "api.routes.public_agent.get_telephony_provider_by_id",
             new=AsyncMock(return_value=provider),
         ),
         patch(
@@ -550,7 +630,7 @@ def test_trigger_route_still_returns_success_when_metadata_persistence_fails():
             new=quota_mock,
         ),
         patch(
-            "api.routes.public_agent.get_default_telephony_provider",
+            "api.routes.public_agent.get_telephony_provider_by_id",
             new=AsyncMock(return_value=provider),
         ),
         patch(
@@ -604,7 +684,7 @@ def test_trigger_route_rejects_when_concurrency_limit_reached():
         patch("api.routes.public_agent.db_client") as mock_db,
         patch("api.routes.public_agent.call_concurrency") as mock_concurrency,
         patch(
-            "api.routes.public_agent.get_default_telephony_provider",
+            "api.routes.public_agent.get_telephony_provider_by_id",
             new=AsyncMock(return_value=provider),
         ),
     ):
@@ -643,14 +723,17 @@ def test_trigger_route_rejects_when_concurrency_limit_reached():
     mock_db.create_workflow_run.assert_not_called()
 
 
-def test_trigger_route_releases_concurrency_slot_when_quota_fails():
+@pytest.mark.parametrize("status_code", [402, 422])
+def test_trigger_route_releases_concurrency_slot_when_quota_fails(status_code):
     app = _make_test_app()
     client = TestClient(app)
 
     workflow = _active_workflow(trigger_path="trigger-uuid-123")
     provider = _provider()
     quota_mock = AsyncMock(
-        return_value=SimpleNamespace(has_quota=False, error_message="Quota exceeded")
+        return_value=SimpleNamespace(
+            has_quota=False, error_message="Quota exceeded", status_code=status_code
+        )
     )
     mark_failed_mock = AsyncMock()
 
@@ -666,7 +749,7 @@ def test_trigger_route_releases_concurrency_slot_when_quota_fails():
             new=mark_failed_mock,
         ),
         patch(
-            "api.routes.public_agent.get_default_telephony_provider",
+            "api.routes.public_agent.get_telephony_provider_by_id",
             new=AsyncMock(return_value=provider),
         ),
     ):
@@ -697,10 +780,26 @@ def test_trigger_route_releases_concurrency_slot_when_quota_fails():
             json={"phone_number": "+15551234567"},
         )
 
-    assert response.status_code == 402
+    assert response.status_code == status_code
     mark_failed_mock.assert_awaited_once_with(501, "Quota exceeded")
     mock_concurrency.release_workflow_run_slot.assert_awaited_once_with(501)
     provider.initiate_call.assert_not_awaited()
+
+
+def test_trigger_rejects_inline_credentials_without_echoing_or_creating_run():
+    client = TestClient(_make_test_app())
+    with patch("api.routes.public_agent.db_client") as mock_db:
+        response = client.post(
+            "/public/agent/trigger-uuid-123",
+            headers={"X-API-Key": "test-api-key"},
+            json={
+                "phone_number": "+15551234567",
+                "model_overrides": {"llm": {"settings": {"api_key": "must-not-leak"}}},
+            },
+        )
+    assert response.status_code == 422
+    assert "must-not-leak" not in response.text
+    mock_db.create_workflow_run.assert_not_called()
 
 
 def test_workflow_uuid_route_rejects_archived_workflows():
